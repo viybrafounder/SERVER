@@ -104,6 +104,171 @@ app.get('/rtc/:channelName/:role/:tokentype/:uid', (req, res) => {
   }
 });
 
+// ============================================================================
+// Male -> Female Push Notification Relay (FCM HTTP v1 API, zero extra deps)
+// ============================================================================
+const crypto = require('crypto');
+const https = require('https');
+
+let cachedFcmAccessToken = '';
+let cachedFcmTokenExpiryMs = 0;
+
+const httpsJsonRequest = (urlStr, method, headers, bodyStr) =>
+  new Promise((resolve, reject) => {
+    const u = new URL(urlStr);
+    const req = https.request(
+      {
+        hostname: u.hostname,
+        port: u.port || 443,
+        path: u.pathname + u.search,
+        method,
+        headers: {
+          ...headers,
+          'Content-Length': Buffer.byteLength(bodyStr),
+        },
+      },
+      res => {
+        let data = '';
+        res.on('data', chunk => {
+          data += chunk;
+        });
+        res.on('end', () => {
+          resolve({ status: res.statusCode || 500, body: data });
+        });
+      },
+    );
+    req.on('error', reject);
+    req.write(bodyStr);
+    req.end();
+  });
+
+const getFcmAccessToken = async serviceAccount => {
+  if (cachedFcmAccessToken && Date.now() < cachedFcmTokenExpiryMs - 60000) {
+    return cachedFcmAccessToken;
+  }
+  const nowSec = Math.floor(Date.now() / 1000);
+  const headerB64 = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url');
+  const claimB64 = Buffer.from(
+    JSON.stringify({
+      iss: serviceAccount.client_email,
+      scope: 'https://www.googleapis.com/auth/firebase.messaging',
+      aud: 'https://oauth2.googleapis.com/token',
+      iat: nowSec,
+      exp: nowSec + 3600,
+    }),
+  ).toString('base64url');
+
+  const signInput = `${headerB64}.${claimB64}`;
+  const signer = crypto.createSign('RSA-SHA256');
+  signer.update(signInput);
+  const signatureB64 = signer.sign(serviceAccount.private_key, 'base64url');
+  const assertion = `${signInput}.${signatureB64}`;
+
+  const formBody = `grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=${encodeURIComponent(assertion)}`;
+  const resp = await httpsJsonRequest(
+    'https://oauth2.googleapis.com/token',
+    'POST',
+    { 'Content-Type': 'application/x-www-form-urlencoded' },
+    formBody,
+  );
+  const parsed = JSON.parse(resp.body || '{}');
+  if (!parsed.access_token) {
+    throw new Error(`OAuth token exchange failed: ${resp.body}`);
+  }
+  cachedFcmAccessToken = parsed.access_token;
+  cachedFcmTokenExpiryMs = Date.now() + (Number(parsed.expires_in || 3600) * 1000);
+  return cachedFcmAccessToken;
+};
+
+app.post('/send-push', async (req, res) => {
+  try {
+    const {
+      token,
+      type,
+      direction,
+      eventId,
+      senderId,
+      senderName,
+      senderGender,
+      receiverId,
+      receiverGender,
+      callType,
+      title,
+      body,
+    } = req.body || {};
+
+    // Strict Male -> Female rule: never send Female -> Male
+    const sGender = String(senderGender || '').trim().toLowerCase();
+    const rGender = String(receiverGender || '').trim().toLowerCase();
+    if (direction !== 'male_to_female' || sGender !== 'male' || rGender !== 'female') {
+      return res.json({ sent: false, skipped: true, reason: 'male_to_female_only' });
+    }
+
+    if (!token || !title || !body) {
+      return res.status(400).json({ sent: false, error: 'Missing token, title, or body' });
+    }
+
+    const rawSa = process.env.FIREBASE_SERVICE_ACCOUNT_JSON || '';
+    if (!rawSa.trim()) {
+      return res.status(503).json({
+        sent: false,
+        error: 'FIREBASE_SERVICE_ACCOUNT_JSON is not configured on push server',
+      });
+    }
+
+    const serviceAccount = JSON.parse(rawSa);
+    const projectId = serviceAccount.project_id || 'viybra-backup-6d378';
+    const accessToken = await getFcmAccessToken(serviceAccount);
+
+    const fcmPayload = JSON.stringify({
+      message: {
+        token,
+        notification: {
+          title: String(title),
+          body: String(body),
+        },
+        android: {
+          priority: 'high',
+          notification: {
+            channel_id: 'viybra_female_alerts',
+            sound: 'default',
+            default_vibrate_timings: true,
+          },
+        },
+        data: {
+          direction: 'male_to_female',
+          type: String(type || 'chat'),
+          eventId: String(eventId || ''),
+          senderId: String(senderId || ''),
+          senderName: String(senderName || ''),
+          receiverId: String(receiverId || ''),
+          callType: String(callType || 'audio'),
+          title: String(title),
+          body: String(body),
+        },
+      },
+    });
+
+    const fcmResp = await httpsJsonRequest(
+      `https://fcm.googleapis.com/v1/projects/${projectId}/messages:send`,
+      'POST',
+      {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`,
+      },
+      fcmPayload,
+    );
+
+    if (fcmResp.status >= 200 && fcmResp.status < 300) {
+      return res.json({ sent: true });
+    }
+    return res.status(fcmResp.status).json({ sent: false, details: fcmResp.body });
+  } catch (err) {
+    console.error('[PUSH_SERVER_ERROR]', err.message);
+    return res.status(500).json({ sent: false, error: err.message });
+  }
+});
+
 const os = require('os');
 const { exec } = require('child_process');
 
@@ -155,4 +320,3 @@ app.listen(PORT, '0.0.0.0', () => {
     setInterval(reverseAllDevices, 10000);
   }
 });
-
