@@ -142,7 +142,7 @@ const httpsJsonRequest = (urlStr, method, headers, bodyStr) =>
     req.end();
   });
 
-const getFcmAccessToken = async serviceAccount => {
+const getGoogleAccessToken = async serviceAccount => {
   if (cachedFcmAccessToken && Date.now() < cachedFcmTokenExpiryMs - 60000) {
     return cachedFcmAccessToken;
   }
@@ -151,7 +151,7 @@ const getFcmAccessToken = async serviceAccount => {
   const claimB64 = Buffer.from(
     JSON.stringify({
       iss: serviceAccount.client_email,
-      scope: 'https://www.googleapis.com/auth/firebase.messaging',
+      scope: 'https://www.googleapis.com/auth/firebase.messaging https://www.googleapis.com/auth/datastore',
       aud: 'https://oauth2.googleapis.com/token',
       iat: nowSec,
       exp: nowSec + 3600,
@@ -180,6 +180,61 @@ const getFcmAccessToken = async serviceAccount => {
   return cachedFcmAccessToken;
 };
 
+const getFcmAccessToken = getGoogleAccessToken;
+
+const decodeFirestoreValue = val => {
+  if (!val || typeof val !== 'object') return undefined;
+  if ('stringValue' in val) return val.stringValue;
+  if ('booleanValue' in val) return Boolean(val.booleanValue);
+  if ('integerValue' in val) return Number(val.integerValue);
+  if ('doubleValue' in val) return Number(val.doubleValue);
+  if ('timestampValue' in val) return val.timestampValue;
+  if ('nullValue' in val) return null;
+  if (val.arrayValue && Array.isArray(val.arrayValue.values)) {
+    return val.arrayValue.values.map(decodeFirestoreValue);
+  }
+  if (val.mapValue && val.mapValue.fields) {
+    return decodeFirestoreDocFields(val.mapValue.fields);
+  }
+  return undefined;
+};
+
+const decodeFirestoreDocFields = fields => {
+  const out = {};
+  if (!fields || typeof fields !== 'object') return out;
+  for (const [k, v] of Object.entries(fields)) {
+    out[k] = decodeFirestoreValue(v);
+  }
+  return out;
+};
+
+const normalizeServerGender = raw => {
+  const s = String(raw || '').trim().toLowerCase();
+  if (s === 'female' || s === 'f' || s === 'woman' || s === 'girl') return 'female';
+  if (s === 'male' || s === 'm' || s === 'man' || s === 'boy') return 'male';
+  return '';
+};
+
+const isServerFemaleOrHost = data => {
+  const norm = normalizeServerGender(data?.gender);
+  if (norm === 'female') return true;
+  if (norm === 'male') return false;
+  const role = String(data?.role || '').trim().toLowerCase();
+  const kyc = String(data?.kyc_status || data?.kycStatus || '').trim().toLowerCase();
+  return Boolean(data?.is_host || data?.isHost || role === 'host' || kyc === 'approved');
+};
+
+const isServerAccountSuspended = data => {
+  if (!data) return false;
+  if (data.is_suspended === true || data.isSuspended === true) return true;
+  const st = String(data.account_status || data.accountStatus || data.status || '').trim().toLowerCase();
+  return st === 'suspended' || st === 'banned' || st === 'deleted';
+};
+
+const lastOnlineNotifyMsBySender = new Map();
+const ONLINE_NOTIFY_COOLDOWN_MS = 3 * 60 * 1000;
+const ONLINE_NOTIFY_BATCH_LIMIT = 30;
+
 app.post('/send-push', async (req, res) => {
   try {
     const {
@@ -187,20 +242,27 @@ app.post('/send-push', async (req, res) => {
       type,
       direction,
       eventId,
+      callRequestId,
       senderId,
       senderName,
       senderGender,
       receiverId,
       receiverGender,
       callType,
+      receiverPlatform,
+      receiverSupportsCallStateValidation,
       title,
       body,
     } = req.body || {};
 
-    // Strict Male -> Female rule: never send Female -> Male
+    // Strict Male -> Female rule for chat/calls; allow user_online in either opposite-gender direction
     const sGender = String(senderGender || '').trim().toLowerCase();
     const rGender = String(receiverGender || '').trim().toLowerCase();
-    if (direction !== 'male_to_female' || sGender !== 'male' || rGender !== 'female') {
+    const isOnlineAlert =
+      type === 'user_online' &&
+      ((direction === 'male_to_female' && sGender === 'male' && rGender === 'female') ||
+        (direction === 'female_to_male' && sGender === 'female' && rGender === 'male'));
+    if (!isOnlineAlert && (direction !== 'male_to_female' || sGender !== 'male' || rGender !== 'female')) {
       return res.json({ sent: false, skipped: true, reason: 'male_to_female_only' });
     }
 
@@ -220,28 +282,44 @@ app.post('/send-push', async (req, res) => {
     const projectId = serviceAccount.project_id || 'viybra-backup-6d378';
     const accessToken = await getFcmAccessToken(serviceAccount);
 
+    const platform = String(receiverPlatform || '').trim().toLowerCase();
+    const isAndroidCallLifecyclePush =
+      platform === 'android' &&
+      receiverSupportsCallStateValidation === true &&
+      (type === 'incoming_call' || type === 'call_cancelled');
+
     const fcmPayload = JSON.stringify({
       message: {
         token,
-        notification: {
-          title: String(title),
-          body: String(body),
-        },
+        ...(!isAndroidCallLifecyclePush && type !== 'call_cancelled'
+          ? {
+              notification: {
+                title: String(title),
+                body: String(body),
+              },
+            }
+          : {}),
         android: {
           priority: 'high',
-          notification: {
-            channel_id: 'viybra_female_alerts',
-            sound: 'default',
-            default_vibrate_timings: true,
-          },
+          ...(isAndroidCallLifecyclePush
+            ? { ttl: type === 'incoming_call' ? '14s' : '0s' }
+            : {
+                notification: {
+                  channel_id: 'viybra_female_alerts',
+                  sound: 'default',
+                  default_vibrate_timings: true,
+                },
+              }),
         },
         data: {
           direction: 'male_to_female',
           type: String(type || 'chat'),
           eventId: String(eventId || ''),
+          callRequestId: String(callRequestId || ''),
           senderId: String(senderId || ''),
           senderName: String(senderName || ''),
           receiverId: String(receiverId || ''),
+          receiverPlatform: platform,
           callType: String(callType || 'audio'),
           title: String(title),
           body: String(body),
@@ -265,6 +343,193 @@ app.post('/send-push', async (req, res) => {
     return res.status(fcmResp.status).json({ sent: false, details: fcmResp.body });
   } catch (err) {
     console.error('[PUSH_SERVER_ERROR]', err.message);
+    return res.status(500).json({ sent: false, error: err.message });
+  }
+});
+
+/**
+ * Notify the last 30 active opposite-gender users when a Male or KYC-approved Female comes online.
+ */
+app.post('/notify-online', async (req, res) => {
+  try {
+    const { senderId, senderName, senderGender, eventId } = req.body || {};
+    const cleanSenderId = String(senderId || '').trim();
+    const sGender = normalizeServerGender(senderGender);
+    if (!cleanSenderId || (sGender !== 'male' && sGender !== 'female')) {
+      return res.status(400).json({ sent: false, error: 'Missing valid senderId or senderGender' });
+    }
+
+    const nowMs = Date.now();
+    const lastSentMs = lastOnlineNotifyMsBySender.get(cleanSenderId) || 0;
+    if (nowMs - lastSentMs < ONLINE_NOTIFY_COOLDOWN_MS) {
+      return res.json({ sent: false, throttled: true, reason: 'cooldown' });
+    }
+    lastOnlineNotifyMsBySender.set(cleanSenderId, nowMs);
+    if (lastOnlineNotifyMsBySender.size > 1000) {
+      const oldestKey = lastOnlineNotifyMsBySender.keys().next().value;
+      if (oldestKey) lastOnlineNotifyMsBySender.delete(oldestKey);
+    }
+
+    const rawSa = process.env.FIREBASE_SERVICE_ACCOUNT_JSON || '';
+    if (!rawSa.trim()) {
+      return res.status(503).json({
+        sent: false,
+        error: 'FIREBASE_SERVICE_ACCOUNT_JSON is not configured on push server',
+      });
+    }
+
+    const serviceAccount = JSON.parse(rawSa);
+    const projectId = serviceAccount.project_id || 'viybra-backup-6d378';
+    const accessToken = await getGoogleAccessToken(serviceAccount);
+
+    // Fetch recent users ordered by last_seen DESC (single-field index, no composite index needed)
+    const runQueryResp = await httpsJsonRequest(
+      `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents:runQuery`,
+      'POST',
+      {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`,
+      },
+      JSON.stringify({
+        structuredQuery: {
+          from: [{ collectionId: 'users' }],
+          orderBy: [{ field: { fieldPath: 'last_seen' }, direction: 'DESCENDING' }],
+          limit: 350,
+        },
+      }),
+    );
+
+    if (runQueryResp.status < 200 || runQueryResp.status >= 300) {
+      return res.status(runQueryResp.status).json({
+        sent: false,
+        error: 'Firestore query failed',
+        details: runQueryResp.body,
+      });
+    }
+
+    let rows = [];
+    try {
+      rows = JSON.parse(runQueryResp.body || '[]');
+    } catch {
+      rows = [];
+    }
+
+    const targetGender = sGender === 'male' ? 'female' : 'male';
+    const direction = sGender === 'male' ? 'male_to_female' : 'female_to_male';
+    const targetTab = sGender === 'male' ? 'calls' : 'home';
+    const seenTokens = new Set();
+    const recipients = [];
+    let resolvedSenderName = String(senderName || '').trim();
+
+    for (const row of rows) {
+      const doc = row?.document;
+      if (!doc?.name || !doc?.fields) continue;
+      const docUid = doc.name.split('/').pop() || '';
+      const data = decodeFirestoreDocFields(doc.fields);
+
+      if (docUid === cleanSenderId) {
+        if (!resolvedSenderName) {
+          resolvedSenderName = String(data.display_name || data.name || '').trim();
+        }
+        // Authoritative check: never broadcast if sender is suspended or unapproved Female
+        if (isServerAccountSuspended(data)) {
+          return res.json({ sent: false, skipped: true, reason: 'sender_suspended' });
+        }
+        if (sGender === 'female') {
+          const kyc = String(data.kyc_status || data.kycStatus || '').trim().toLowerCase();
+          if (kyc && kyc !== 'approved') {
+            return res.json({ sent: false, skipped: true, reason: 'female_kyc_not_approved' });
+          }
+        }
+        continue;
+      }
+
+      if (recipients.length >= ONLINE_NOTIFY_BATCH_LIMIT) continue;
+      if (isServerAccountSuspended(data)) continue;
+
+      const token = String(data.fcm_token || '').trim();
+      if (!token || seenTokens.has(token)) continue;
+
+      const rNorm = normalizeServerGender(data.gender);
+      const rIsFemale = isServerFemaleOrHost(data);
+
+      if (targetGender === 'female') {
+        if (!rIsFemale || rNorm === 'male') continue;
+        const kyc = String(data.kyc_status || data.kycStatus || '').trim().toLowerCase();
+        if (kyc === 'pending' || kyc === 'rejected' || kyc === 'removed' || kyc === 'none') continue;
+      } else {
+        if (rNorm !== 'male' || rIsFemale) continue;
+      }
+
+      seenTokens.add(token);
+      recipients.push({ uid: docUid, token });
+    }
+
+    if (recipients.length === 0) {
+      return res.json({ sent: true, notifiedCount: 0, targetGender });
+    }
+
+    const displayName = resolvedSenderName || (sGender === 'female' ? 'A friend' : 'Someone');
+    const title = `${displayName} is Online Now 🟢`;
+    const body =
+      sGender === 'female'
+        ? `Tap to call or chat with ${displayName} on Viybra`
+        : `Open Viybra & go online to connect with ${displayName}`;
+    const cleanEventId = String(eventId || `online_${cleanSenderId}_${nowMs}`);
+
+    const results = await Promise.allSettled(
+      recipients.map(r => {
+        const fcmPayload = JSON.stringify({
+          message: {
+            token: r.token,
+            notification: { title, body },
+            android: {
+              priority: 'high',
+              ttl: '300s',
+              notification: {
+                channel_id: 'viybra_female_alerts',
+                sound: 'default',
+                default_vibrate_timings: true,
+              },
+            },
+            data: {
+              direction,
+              type: 'user_online',
+              eventId: cleanEventId,
+              senderId: cleanSenderId,
+              senderName: displayName,
+              senderGender: sGender === 'female' ? 'Female' : 'Male',
+              receiverId: r.uid,
+              targetTab,
+              title,
+              body,
+            },
+          },
+        });
+        return httpsJsonRequest(
+          `https://fcm.googleapis.com/v1/projects/${projectId}/messages:send`,
+          'POST',
+          {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${accessToken}`,
+          },
+          fcmPayload,
+        );
+      }),
+    );
+
+    const notifiedCount = results.filter(
+      r => r.status === 'fulfilled' && r.value.status >= 200 && r.value.status < 300,
+    ).length;
+
+    return res.json({
+      sent: true,
+      notifiedCount,
+      candidateCount: recipients.length,
+      targetGender,
+    });
+  } catch (err) {
+    console.error('[ONLINE_PUSH_SERVER_ERROR]', err.message);
     return res.status(500).json({ sent: false, error: err.message });
   }
 });
@@ -320,3 +585,4 @@ app.listen(PORT, '0.0.0.0', () => {
     setInterval(reverseAllDevices, 10000);
   }
 });
+
