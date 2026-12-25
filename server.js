@@ -252,6 +252,7 @@ app.post('/send-push', async (req, res) => {
       receiverId,
       receiverGender,
       callType,
+      gameType,
       receiverPlatform,
       receiverSupportsCallStateValidation,
       title,
@@ -285,15 +286,34 @@ app.post('/send-push', async (req, res) => {
     const accessToken = await getFcmAccessToken(serviceAccount);
 
     const platform = String(receiverPlatform || '').trim().toLowerCase();
-    const isAndroidCallLifecyclePush =
-      platform === 'android' &&
-      receiverSupportsCallStateValidation === true &&
-      (type === 'incoming_call' || type === 'call_cancelled');
+    const isCallLifecyclePush =
+      type === 'incoming_call' || type === 'call_cancelled' || type === 'missed_call';
+    const isDataOnlyCallPush =
+      platform === 'android'
+        ? type === 'incoming_call' || type === 'call_cancelled'
+        : receiverSupportsCallStateValidation === true &&
+          (type === 'incoming_call' || type === 'call_cancelled');
+
+    const androidConfig = {
+      priority: 'high',
+      ...(type === 'incoming_call'
+        ? { ttl: '25s' }
+        : type === 'call_cancelled'
+          ? { ttl: '0s' }
+          : {
+              ttl: '120s',
+              notification: {
+                channel_id: 'viybra_female_alerts',
+                sound: 'default',
+                default_vibrate_timings: true,
+              },
+            }),
+    };
 
     const fcmPayload = JSON.stringify({
       message: {
         token,
-        ...(!isAndroidCallLifecyclePush && type !== 'call_cancelled'
+        ...(!isDataOnlyCallPush && type !== 'call_cancelled'
           ? {
               notification: {
                 title: String(title),
@@ -301,18 +321,7 @@ app.post('/send-push', async (req, res) => {
               },
             }
           : {}),
-        android: {
-          priority: 'high',
-          ...(isAndroidCallLifecyclePush
-            ? { ttl: type === 'incoming_call' ? '14s' : '0s' }
-            : {
-                notification: {
-                  channel_id: 'viybra_female_alerts',
-                  sound: 'default',
-                  default_vibrate_timings: true,
-                },
-              }),
-        },
+        android: androidConfig,
         data: {
           direction: String(direction || 'male_to_female'),
           type: String(type || 'chat'),
@@ -321,10 +330,12 @@ app.post('/send-push', async (req, res) => {
           senderId: String(senderId || ''),
           senderName: String(senderName || ''),
           receiverId: String(receiverId || ''),
-          receiverPlatform: platform,
+          receiverPlatform: platform || 'android',
           callType: String(callType || 'audio'),
+          gameType: String(gameType || ''),
           title: String(title),
           body: String(body),
+          isCallLifecyclePush: String(isCallLifecyclePush),
         },
       },
     });
