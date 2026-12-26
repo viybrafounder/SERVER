@@ -298,7 +298,7 @@ app.post('/send-push', async (req, res) => {
             notification: {
               channel_id: 'viybra_incoming_calls_v2',
               icon: 'ic_stat_viybra',
-              color: '#FF2A75',
+              color: '#000000',
               sound: 'default',
               default_vibrate_timings: true,
               notification_priority: 'PRIORITY_MAX',
@@ -313,7 +313,7 @@ app.post('/send-push', async (req, res) => {
               notification: {
                 channel_id: 'viybra_female_alerts',
                 icon: 'ic_stat_viybra',
-                color: '#FF2A75',
+                color: '#000000',
                 sound: 'default',
                 default_vibrate_timings: true,
               },
@@ -510,7 +510,7 @@ app.post('/notify-online', async (req, res) => {
               notification: {
                 channel_id: 'viybra_female_alerts',
                 icon: 'ic_stat_viybra',
-                color: '#FF2A75',
+                color: '#000000',
                 sound: 'default',
                 default_vibrate_timings: true,
               },
@@ -707,7 +707,7 @@ app.post('/notify-chat', async (req, res) => {
           notification: {
             channel_id: 'viybra_female_alerts',
             icon: 'ic_stat_viybra',
-            color: '#FF2A75',
+            color: '#000000',
             sound: 'default',
             default_vibrate_timings: true,
             tag: `chat_${cleanChatId}`,
