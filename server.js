@@ -288,16 +288,22 @@ app.post('/send-push', async (req, res) => {
     const platform = String(receiverPlatform || '').trim().toLowerCase();
     const isCallLifecyclePush =
       type === 'incoming_call' || type === 'call_cancelled' || type === 'missed_call';
-    const isDataOnlyCallPush =
-      platform === 'android'
-        ? type === 'incoming_call' || type === 'call_cancelled'
-        : receiverSupportsCallStateValidation === true &&
-          (type === 'incoming_call' || type === 'call_cancelled');
+    const isDataOnlyCallPush = type === 'call_cancelled';
 
     const androidConfig = {
       priority: 'high',
       ...(type === 'incoming_call'
-        ? { ttl: '25s' }
+        ? {
+            ttl: '25s',
+            notification: {
+              channel_id: 'viybra_incoming_calls_v2',
+              sound: 'default',
+              default_vibrate_timings: true,
+              notification_priority: 'PRIORITY_MAX',
+              visibility: 'PUBLIC',
+              ...(eventId || callRequestId ? { tag: String(eventId || `incoming_${callRequestId}`) } : {}),
+            },
+          }
         : type === 'call_cancelled'
           ? { ttl: '0s' }
           : {
