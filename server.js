@@ -232,7 +232,9 @@ const isServerAccountSuspended = data => {
 };
 
 const lastOnlineNotifyMsBySender = new Map();
-const ONLINE_NOTIFY_COOLDOWN_MS = 3 * 60 * 1000;
+const PER_MALE_ONLINE_COOLDOWN_MS = 5 * 60 * 1000; // 5 mins per individual male user
+let lastFemaleToMaleOnlineNotifyMs = 0;
+const FEMALE_TO_MALE_COOLDOWN_MS = 15 * 60 * 1000; // 15 mins global cooldown for male recipients
 const ONLINE_NOTIFY_BATCH_LIMIT = 30;
 
 const chatPushCooldowns = new Map();
@@ -371,11 +373,12 @@ app.post('/send-push', async (req, res) => {
 });
 
 /**
- * Notify the last 30 active opposite-gender users when a Male or KYC-approved Female comes online.
+ * Notify the last 30 recently active offline opposite-gender users
+ * when a Male or KYC-approved Female comes online (matching BAE logic, 30 on both sides).
  */
 app.post('/notify-online', async (req, res) => {
   try {
-    const { senderId, senderName, senderGender, eventId } = req.body || {};
+    const { senderId, senderName, senderGender, eventId, force } = req.body || {};
     const cleanSenderId = String(senderId || '').trim();
     const sGender = normalizeServerGender(senderGender);
     if (!cleanSenderId || (sGender !== 'male' && sGender !== 'female')) {
@@ -383,14 +386,17 @@ app.post('/notify-online', async (req, res) => {
     }
 
     const nowMs = Date.now();
-    const lastSentMs = lastOnlineNotifyMsBySender.get(cleanSenderId) || 0;
-    if (nowMs - lastSentMs < ONLINE_NOTIFY_COOLDOWN_MS) {
-      return res.json({ sent: false, throttled: true, reason: 'cooldown' });
-    }
-    lastOnlineNotifyMsBySender.set(cleanSenderId, nowMs);
-    if (lastOnlineNotifyMsBySender.size > 1000) {
-      const oldestKey = lastOnlineNotifyMsBySender.keys().next().value;
-      if (oldestKey) lastOnlineNotifyMsBySender.delete(oldestKey);
+    if (!force) {
+      if (sGender === 'male') {
+        const lastSentMs = lastOnlineNotifyMsBySender.get(cleanSenderId) || 0;
+        if (nowMs - lastSentMs < PER_MALE_ONLINE_COOLDOWN_MS) {
+          return res.json({ sent: false, throttled: true, reason: 'user_cooldown' });
+        }
+      } else {
+        if (lastFemaleToMaleOnlineNotifyMs && nowMs - lastFemaleToMaleOnlineNotifyMs < FEMALE_TO_MALE_COOLDOWN_MS) {
+          return res.json({ sent: false, throttled: true, reason: 'male_global_cooldown' });
+        }
+      }
     }
 
     const rawSa = process.env.FIREBASE_SERVICE_ACCOUNT_JSON || '';
@@ -405,6 +411,13 @@ app.post('/notify-online', async (req, res) => {
     const projectId = serviceAccount.project_id || 'viybra-backup-6d378';
     const accessToken = await getGoogleAccessToken(serviceAccount);
 
+    const targetGender = sGender === 'male' ? 'female' : 'male';
+    const genderValues =
+      targetGender === 'female'
+        ? [{ stringValue: 'Female' }, { stringValue: 'female' }, { stringValue: 'FEMALE' }]
+        : [{ stringValue: 'Male' }, { stringValue: 'male' }, { stringValue: 'MALE' }];
+
+    // Query target gender users directly (single-field IN requires no composite index)
     const runQueryResp = await httpsJsonRequest(
       `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents:runQuery`,
       'POST',
@@ -415,8 +428,14 @@ app.post('/notify-online', async (req, res) => {
       JSON.stringify({
         structuredQuery: {
           from: [{ collectionId: 'users' }],
-          orderBy: [{ field: { fieldPath: 'fcm_updated_at' }, direction: 'DESCENDING' }],
-          limit: 350,
+          where: {
+            fieldFilter: {
+              field: { fieldPath: 'gender' },
+              op: 'IN',
+              value: { arrayValue: { values: genderValues } },
+            },
+          },
+          limit: 150,
         },
       }),
     );
@@ -436,40 +455,49 @@ app.post('/notify-online', async (req, res) => {
       rows = [];
     }
 
-    const targetGender = sGender === 'male' ? 'female' : 'male';
     const direction = sGender === 'male' ? 'male_to_female' : 'female_to_male';
     const targetTab = sGender === 'male' ? 'calls' : 'home';
-    const seenTokens = new Set();
-    const recipients = [];
     let resolvedSenderName = String(senderName || '').trim();
 
+    if (!resolvedSenderName) {
+      try {
+        const senderDocResp = await httpsJsonRequest(
+          `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents/users/${encodeURIComponent(cleanSenderId)}`,
+          'GET',
+          { Authorization: `Bearer ${accessToken}` },
+          '',
+        );
+        if (senderDocResp.status >= 200 && senderDocResp.status < 300) {
+          const parsedDoc = JSON.parse(senderDocResp.body || '{}');
+          const senderData = decodeFirestoreDocFields(parsedDoc.fields);
+          resolvedSenderName = String(senderData.display_name || senderData.name || '').trim();
+          if (isServerAccountSuspended(senderData)) {
+            return res.json({ sent: false, skipped: true, reason: 'sender_suspended' });
+          }
+          if (sGender === 'female') {
+            const kyc = String(senderData.kyc_status || senderData.kycStatus || '').trim().toLowerCase();
+            if (kyc && kyc !== 'approved') {
+              return res.json({ sent: false, skipped: true, reason: 'female_kyc_not_approved' });
+            }
+          }
+        }
+      } catch {}
+    }
+
+    const candidates = [];
     for (const row of rows) {
       const doc = row?.document;
       if (!doc?.name || !doc?.fields) continue;
       const docUid = doc.name.split('/').pop() || '';
+      if (docUid === cleanSenderId) continue;
+
       const data = decodeFirestoreDocFields(doc.fields);
-
-      if (docUid === cleanSenderId) {
-        if (!resolvedSenderName) {
-          resolvedSenderName = String(data.display_name || data.name || '').trim();
-        }
-        if (isServerAccountSuspended(data)) {
-          return res.json({ sent: false, skipped: true, reason: 'sender_suspended' });
-        }
-        if (sGender === 'female') {
-          const kyc = String(data.kyc_status || data.kycStatus || '').trim().toLowerCase();
-          if (kyc && kyc !== 'approved') {
-            return res.json({ sent: false, skipped: true, reason: 'female_kyc_not_approved' });
-          }
-        }
-        continue;
-      }
-
-      if (recipients.length >= ONLINE_NOTIFY_BATCH_LIMIT) continue;
       if (isServerAccountSuspended(data)) continue;
 
-      const token = String(data.fcm_token || '').trim();
-      if (!token || seenTokens.has(token)) continue;
+      // Skip users who are ALREADY ONLINE or IN A CALL (same as BAE)
+      if (data.is_online === true || data.call_state === 'in_call' || data.call_state === 'busy') {
+        continue;
+      }
 
       const rNorm = normalizeServerGender(data.gender);
       const rIsFemale = isServerFemaleOrHost(data);
@@ -482,12 +510,24 @@ app.post('/notify-online', async (req, res) => {
         if (rNorm !== 'male' || rIsFemale) continue;
       }
 
-      seenTokens.add(token);
-      recipients.push({ uid: docUid, token });
+      const rawLastSeen = data.last_seen || data.updated_at || data.fcm_updated_at || '';
+      const lastSeenMs = rawLastSeen ? new Date(rawLastSeen).getTime() || 0 : 0;
+      const token = String(data.fcm_token || '').trim();
+
+      candidates.push({ uid: docUid, token, lastSeenMs });
     }
 
-    if (recipients.length === 0) {
-      return res.json({ sent: true, notifiedCount: 0, targetGender });
+    // Sort by last_seen descending and take top 30 most recently active offline users
+    candidates.sort((a, b) => b.lastSeenMs - a.lastSeenMs);
+    const top30 = candidates.slice(0, ONLINE_NOTIFY_BATCH_LIMIT);
+
+    const seenTokens = new Set();
+    const recipients = [];
+    for (const c of top30) {
+      if (c.token && c.token.length > 10 && !seenTokens.has(c.token)) {
+        seenTokens.add(c.token);
+        recipients.push({ uid: c.uid, token: c.token });
+      }
     }
 
     const displayName = resolvedSenderName || (sGender === 'female' ? 'A friend' : 'Someone');
@@ -498,58 +538,101 @@ app.post('/notify-online', async (req, res) => {
         : `Open Viybra & go online to connect with ${displayName}`;
     const cleanEventId = String(eventId || `online_${cleanSenderId}_${nowMs}`);
 
-    const results = await Promise.allSettled(
-      recipients.map(r => {
-        const fcmPayload = JSON.stringify({
-          message: {
-            token: r.token,
-            notification: { title, body },
-            android: {
-              priority: 'high',
-              ttl: '300s',
-              notification: {
-                channel_id: 'viybra_female_alerts',
-                icon: 'ic_stat_viybra',
-                color: '#000000',
-                sound: 'default',
-                default_vibrate_timings: true,
-              },
-            },
-            data: {
-              direction,
-              type: 'user_online',
-              eventId: cleanEventId,
-              senderId: cleanSenderId,
-              senderName: displayName,
-              senderGender: sGender === 'female' ? 'Female' : 'Male',
-              receiverId: r.uid,
-              targetTab,
-              title,
-              body,
-            },
-          },
-        });
-        return httpsJsonRequest(
-          `https://fcm.googleapis.com/v1/projects/${projectId}/messages:send`,
-          'POST',
-          {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${accessToken}`,
-          },
-          fcmPayload,
-        );
-      }),
-    );
+    const buildAndroidAndData = (receiverId = '') => ({
+      android: {
+        priority: 'high',
+        ttl: '300s',
+        notification: {
+          channel_id: 'viybra_female_alerts',
+          icon: 'ic_stat_viybra',
+          color: '#000000',
+          sound: 'default',
+          default_vibrate_timings: true,
+        },
+      },
+      data: {
+        direction,
+        type: 'user_online',
+        eventId: cleanEventId,
+        senderId: cleanSenderId,
+        senderName: displayName,
+        senderGender: sGender === 'female' ? 'Female' : 'Male',
+        receiverId,
+        targetTab,
+        title,
+        body,
+      },
+    });
 
-    const notifiedCount = results.filter(
-      r => r.status === 'fulfilled' && r.value.status >= 200 && r.value.status < 300,
-    ).length;
+    let notifiedCount = 0;
+    let mode = 'direct_token_multicast';
+
+    if (recipients.length > 0) {
+      const results = await Promise.allSettled(
+        recipients.map(r => {
+          const fcmPayload = JSON.stringify({
+            message: {
+              token: r.token,
+              notification: { title, body },
+              ...buildAndroidAndData(r.uid),
+            },
+          });
+          return httpsJsonRequest(
+            `https://fcm.googleapis.com/v1/projects/${projectId}/messages:send`,
+            'POST',
+            {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${accessToken}`,
+            },
+            fcmPayload,
+          );
+        }),
+      );
+
+      notifiedCount = results.filter(
+        r => r.status === 'fulfilled' && r.value.status >= 200 && r.value.status < 300,
+      ).length;
+    } else {
+      // Fallback broadcast to gender topic (same as BAE)
+      const fallbackTopic = targetGender === 'female' ? 'female_users' : 'male_users';
+      mode = `topic_${fallbackTopic}`;
+      const topicPayload = JSON.stringify({
+        message: {
+          topic: fallbackTopic,
+          notification: { title, body },
+          ...buildAndroidAndData(''),
+        },
+      });
+      const topicResp = await httpsJsonRequest(
+        `https://fcm.googleapis.com/v1/projects/${projectId}/messages:send`,
+        'POST',
+        {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${accessToken}`,
+        },
+        topicPayload,
+      );
+      if (topicResp.status >= 200 && topicResp.status < 300) {
+        notifiedCount = 1;
+      }
+    }
+
+    if (sGender === 'male') {
+      lastOnlineNotifyMsBySender.set(cleanSenderId, nowMs);
+      if (lastOnlineNotifyMsBySender.size > 1000) {
+        const oldestKey = lastOnlineNotifyMsBySender.keys().next().value;
+        if (oldestKey) lastOnlineNotifyMsBySender.delete(oldestKey);
+      }
+    } else {
+      lastFemaleToMaleOnlineNotifyMs = nowMs;
+    }
 
     return res.json({
       sent: true,
       notifiedCount,
-      candidateCount: recipients.length,
+      candidateCount: top30.length,
       targetGender,
+      mode,
     });
   } catch (err) {
     console.error('[ONLINE_PUSH_SERVER_ERROR]', err.message);
